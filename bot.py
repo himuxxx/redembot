@@ -1,5 +1,5 @@
 # language: Python 3.11+, file: bot.py, target: Telegram Bot API on Render (polling + health server)
-# Single-file redeem bot with multi-prefix support and strict 1-per-category limit.
+# Single-file redeem bot with universal parser (Email/Phone + Multi-line support).
 
 import os
 import re
@@ -111,31 +111,79 @@ def _gen_unique_code(conn, prefix="SK") -> str:
         if not conn.execute("SELECT 1 FROM codes WHERE code=?", (code,)).fetchone():
             return code
 
-# ---------- stock parsing ----------
-CRED_RE = re.compile(r'^01\d{9}:\S+')
-
+# ---------- Universal Stock Parsing ----------
 def parse_stock(raw: str):
-    if not raw:
-        return []
+    if not raw: return []
     raw = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
-    if not raw:
-        return []
+    if not raw: return []
 
-    parts = re.split(r'\n(?=\s*01\d{9}:\S+)', raw)
-    blobs, seen = [], set()
-    for p in parts:
-        p = p.strip()
-        if not p:
+    lines = raw.split("\n")
+    blobs = []
+    current_blob = []
+    
+    # Keywords that indicate a line is metadata, NOT a new config
+    meta_keywords = [
+        "plan:", "expiry:", "pc key:", "key expiry:", "status:", "found:", 
+        "country:", "api:", "downloaded:", "config by", "configby", 
+        "memberships:", "purchased:", "started:", "date:", "time:",
+        "courses:", "courses =", "role:", "course purchased:"
+    ]
+    
+    for line in lines:
+        line = line.strip()
+        if not line: continue
+        
+        # Clean up specific prefixes like "🎯 HIT | "
+        if line.startswith("🎯 HIT | "):
+            line = line.replace("🎯 HIT | ", "")
+            
+        # Ignore separator lines
+        if line.startswith("===") or line.startswith("---"):
             continue
-        one_line = " ".join(line.strip() for line in p.split("\n") if line.strip())
-        if not CRED_RE.match(one_line):
+            
+        lower_line = line.lower()
+        is_meta = any(lower_line.startswith(mk) for mk in meta_keywords)
+        
+        is_cred = False
+        if ":" in line and not is_meta:
+            # 1. Check if it's a standard email or phone format
+            if re.match(r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}:', line) or re.match(r'^01\d{9}:', line):
+                is_cred = True
+            # 2. Fallback: If it has a colon and no header pipes before it, assume it's a credential
+            elif " | " not in line.split(":")[0]: 
+                is_cred = True
+                
+        if is_cred:
+            if current_blob:
+                blobs.append(" ".join(current_blob))
+                current_blob = []
+            current_blob.append(line)
+        else:
+            if current_blob:
+                current_blob.append(line)
+                
+    if current_blob:
+        blobs.append(" ".join(current_blob))
+        
+    # Filter and deduplicate
+    valid_blobs = []
+    seen = set()
+    for b in blobs:
+        if ":" not in b: continue
+        
+        cred_parts = b.split(":")
+        if len(cred_parts) < 2: continue
+        
+        # Extract `email:pass` or `phone:pass` as the unique deduplication key
+        dedupe_key = (cred_parts[0].strip() + ":" + cred_parts[1].split()[0].split(" |")[0]).strip().lower()
+        
+        if dedupe_key in seen:
             continue
-        cred = one_line.split(None, 1)[0]
-        if cred in seen:
-            continue
-        seen.add(cred)
-        blobs.append(one_line)
-    return blobs
+        seen.add(dedupe_key)
+        
+        valid_blobs.append(b)
+        
+    return valid_blobs
 
 def add_configs(configs, added_by):
     if not configs:
@@ -188,7 +236,7 @@ def redeem(code, tg_user):
             
         prefix = code.split("-")[0]
         
-        # 1. Check if user already redeemed a code from this prefix
+        # Check if user already redeemed a code from this prefix
         redeemed_count = cur.execute(
             "SELECT COUNT(*) c FROM codes WHERE redeemed_by=? AND code LIKE ?", 
             (tg_user.id, f"{prefix}-%")
@@ -197,7 +245,7 @@ def redeem(code, tg_user):
         if redeemed_count >= 1:
             return ("limit_reached", prefix)
 
-        # 2. Validate code
+        # Validate code
         row = cur.execute("SELECT config_id, used FROM codes WHERE code=?", (code,)).fetchone()
         if not row:
             return ("not_found", None)
@@ -208,7 +256,7 @@ def redeem(code, tg_user):
         if not cfg or cfg["status"] != "available":
             return ("no_stock", None)
             
-        # 3. Commit transaction
+        # Commit transaction
         u1 = cur.execute(
             "UPDATE codes SET used=1, redeemed_by=?, redeemed_at=? WHERE code=? AND used=0",
             (tg_user.id, now_str(), code),
@@ -235,7 +283,6 @@ def normalize_code(raw: str) -> str:
     raw = (raw or "").strip().upper().replace(" ", "")
     if "-" in raw:
         return raw
-    # Try to infer prefix from un-dashed input (e.g. SK12345678 -> SK-12345678)
     m = re.match(r'^([A-Z]{2,4})([A-Z0-9]{6,10})$', raw)
     if m:
         return f"{m.group(1)}-{m.group(2)}"
@@ -489,7 +536,7 @@ def _handle_stock_input(m, raw_text: str):
         return bot.reply_to(
             m,
             "❌ No valid configs found.\n"
-            "Each config must start with <code>01XXXXXXXXX:password</code>.",
+            "Each config must start with a valid <b>Email:Password</b> or <b>Phone:Password</b> format.",
         )
     added = add_configs(configs, m.from_user.id)
     total = available_stock()
