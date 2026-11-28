@@ -1,6 +1,5 @@
 # language: Python 3.11+, file: bot.py, target: Telegram Bot API on Render (polling + health server)
-# Single-file redeem bot: admin pastes/uploads bulk stock, /cd N generates N single-use codes, users redeem once.
-# Prefix: SK-  |  Developer credit: @SHAKIB2016
+# Single-file redeem bot with screenshot forwarding to admins.
 
 import os
 import re
@@ -116,9 +115,6 @@ def _gen_unique_code(conn) -> str:
 CRED_RE = re.compile(r'^01\d{9}:\S+')
 
 def parse_stock(raw: str):
-    """Split bulk stock into one blob per credential. Handles single-line
-    (`cred | meta`) and two-line (`cred\\n | meta`) formats.
-    Dedupes by phone:pass — same credential drops on repeat."""
     if not raw:
         return []
     raw = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
@@ -126,7 +122,6 @@ def parse_stock(raw: str):
         return []
 
     parts = re.split(r'\n(?=\s*01\d{9}:\S+)', raw)
-
     blobs, seen = [], set()
     for p in parts:
         p = p.strip()
@@ -221,7 +216,6 @@ def normalize_code(raw: str) -> str:
     if raw.startswith("SK"):
         return "SK-" + raw[2:]
     if raw.startswith("CD-") or raw.startswith("CD"):
-        # backward-compat: accept old CD- prefix, map to SK-
         return "SK-" + raw.lstrip("CDcd-")
     return "SK-" + raw
 
@@ -235,8 +229,9 @@ def send_redeemed(chat_id, tg_user, code, content):
         f"<pre>{safe}</pre>\n"
         "━━━━━━━━━━━━━━━━━━━━\n\n"
         f"🔑 <b>Code:</b> <code>{html.escape(code)}</code>\n"
-        f"⏱ <b>Time:</b> {now_str()}\n"
-        f"👤 <b>Redeemed by:</b> {name}\n\n"
+        f"⏱️ <b>Time:</b> {now_str()}\n"
+        f"👤 <b>Redeemed by:</b> {name}\n"
+        "💌 <b>Please take a screenshot and send it to the bot.</b>\n\n"
         "⚠️ <i>This code is now used and cannot be redeemed again.</i>\n"
         f"🛠 <b>DEVELOPER :</b> <a href=\"https://t.me/{DEVELOPER.lstrip('@')}\">{DEVELOPER}</a>"
     )
@@ -254,6 +249,36 @@ def notify_admins_redeem(tg_user, code):
         except Exception:
             pass
 
+# ---------- screenshot handler ----------
+def _handle_screenshot(m, file_id, is_file=False):
+    sender_name = html.escape(m.from_user.first_name or "User")
+    username = f"@{m.from_user.username}" if m.from_user.username else "No username"
+    caption = (
+        f"📸 <b>New Screenshot Received</b>\n\n"
+        f"👤 <b>From:</b> {sender_name} ({username})\n"
+        f"🆔 <b>User ID:</b> <code>{m.from_user.id}</code>"
+    )
+    for aid in ADMIN_IDS:
+        try:
+            if is_file:
+                bot.send_document(aid, file_id, caption=caption, parse_mode="HTML")
+            else:
+                bot.send_photo(aid, file_id, caption=caption, parse_mode="HTML")
+        except Exception as e:
+            log.error(f"Failed to send screenshot to admin {aid}: {e}")
+            
+    bot.reply_to(
+        m, 
+        "✅ <b>Screenshot Received!</b>\n\nAdmin will verify it shortly. Thank you!", 
+        parse_mode="HTML"
+    )
+
+@bot.message_handler(content_types=["photo"])
+def on_photo(m):
+    if is_admin(m.from_user.id):
+        return  # admins don't need to send screenshots
+    _handle_screenshot(m, m.photo[-1].file_id, is_file=False)
+
 # ---------- panels ----------
 def user_panel():
     kb = types.InlineKeyboardMarkup(row_width=2)
@@ -262,7 +287,7 @@ def user_panel():
         types.InlineKeyboardButton("📊 My Stats",   callback_data="u:stats"),
     )
     kb.add(
-        types.InlineKeyboardButton("📥 My Configs", callback_data="u:configs"),
+        types.InlineKeyboardButton("📥 My Redeem", callback_data="u:configs"),
         types.InlineKeyboardButton("❓ Help",       callback_data="u:help"),
     )
     return kb
@@ -327,6 +352,7 @@ def cmd_help(m):
     bot.reply_to(
         m,
         "🔑 <code>/redeem CODE</code> — redeem a code\n"
+        "📸 Send screenshot — verify your redeem\n"
         "📊 /start — open your panel\n\n"
         f"🛠 DEVLOPER : {DEVELOPER}",
         disable_web_page_preview=True,
@@ -435,22 +461,33 @@ def _handle_stock_input(m, raw_text: str):
 
 @bot.message_handler(content_types=["document"])
 def on_document(m):
-    if not is_admin(m.from_user.id):
-        return
     doc = m.document
     fname = (doc.file_name or "").lower()
-    if not fname.endswith((".txt", ".text", ".log")):
-        return bot.reply_to(m, "❌ Only .txt files are accepted for stock upload.")
-    if doc.file_size and doc.file_size > 5 * 1024 * 1024:
-        return bot.reply_to(m, "❌ File too large (max 5 MB).")
-    try:
-        file_info = bot.get_file(doc.file_id)
-        data = bot.download_file(file_info.file_path)
-        raw = data.decode("utf-8", errors="ignore")
-    except Exception as e:
-        log.exception("download failed")
-        return bot.reply_to(m, f"❌ Download failed: {e}")
-    _handle_stock_input(m, raw)
+    
+    # Admin stock upload (.txt)
+    if fname.endswith((".txt", ".text", ".log")):
+        if not is_admin(m.from_user.id):
+            return bot.reply_to(m, "⛔ Admin only.")
+        if doc.file_size and doc.file_size > 5 * 1024 * 1024:
+            return bot.reply_to(m, "❌ File too large (max 5 MB).")
+        try:
+            file_info = bot.get_file(doc.file_id)
+            data = bot.download_file(file_info.file_path)
+            raw = data.decode("utf-8", errors="ignore")
+        except Exception as e:
+            log.exception("download failed")
+            return bot.reply_to(m, f"❌ Download failed: {e}")
+        _handle_stock_input(m, raw)
+        return
+        
+    # Image file as screenshot
+    if fname.endswith((".jpg", ".jpeg", ".png", ".webp")):
+        if is_admin(m.from_user.id):
+            return
+        _handle_screenshot(m, doc.file_id, is_file=True)
+        return
+        
+    bot.reply_to(m, "❌ Unsupported file type.")
 
 # ---------- stats / codes / users ----------
 def _send_stats(chat_id):
@@ -671,12 +708,12 @@ def on_cb(c):
             conn.close()
         bot.answer_callback_query(c.id)
         if not rows:
-            return bot.send_message(chat, "📥 You haven't redeemed any configs yet.")
+            return bot.send_message(chat, "📥 You haven't redeemed anything yet.")
         for r in rows:
             safe = html.escape(r["content"])
             bot.send_message(
                 chat,
-                f"📥 <b>Your Config</b>\n⏱ {r['claimed_at']}\n\n<pre>{safe}</pre>",
+                f"📥 <b>Your Redeem</b>\n⏱ {r['claimed_at']}\n\n<pre>{safe}</pre>",
             )
 
     elif data == "u:help":
