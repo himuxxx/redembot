@@ -1,5 +1,5 @@
 # language: Python 3.11+, file: bot.py, target: Telegram Bot API on Render (polling + health server)
-# Single-file redeem bot with universal parser (Email/Phone + Multi-line support).
+# Single-file redeem bot with smart universal parser.
 
 import os
 import re
@@ -121,23 +121,23 @@ def parse_stock(raw: str):
     blobs = []
     current_blob = []
     
-    # Keywords that indicate a line is metadata, NOT a new config
+    # Lines starting with these keywords are treated as metadata
     meta_keywords = [
         "plan:", "expiry:", "pc key:", "key expiry:", "status:", "found:", 
         "country:", "api:", "downloaded:", "config by", "configby", 
         "memberships:", "purchased:", "started:", "date:", "time:",
-        "courses:", "courses =", "role:", "course purchased:"
+        "courses:", "courses =", "role:", "course purchased:", "enrolled courses",
+        "plan =", "expiry =", "country =", "api =", "memberships =", "purchased ="
     ]
     
     for line in lines:
         line = line.strip()
         if not line: continue
         
-        # Clean up specific prefixes like "🎯 HIT | "
-        if line.startswith("🎯 HIT | "):
-            line = line.replace("🎯 HIT | ", "")
+        # Strip common hit prefixes
+        line = re.sub(r'^(?:🎯 HIT \| |HIT \| |HIT \|)', '', line, flags=re.IGNORECASE).strip()
             
-        # Ignore separator lines
+        # Skip separator lines
         if line.startswith("===") or line.startswith("---"):
             continue
             
@@ -146,11 +146,13 @@ def parse_stock(raw: str):
         
         is_cred = False
         if ":" in line and not is_meta:
-            # 1. Check if it's a standard email or phone format
-            if re.match(r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}:', line) or re.match(r'^01\d{9}:', line):
+            pre_colon = line.split(":")[0].strip()
+            
+            # It's a credential if it matches an email/phone pattern, 
+            # OR if there's no pipe before the colon (meaning it's likely a user:pass).
+            if re.match(r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$', pre_colon) or re.match(r'^01\d{9}$', pre_colon):
                 is_cred = True
-            # 2. Fallback: If it has a colon and no header pipes before it, assume it's a credential
-            elif " | " not in line.split(":")[0]: 
+            elif " | " not in pre_colon and not pre_colon.startswith("http"):
                 is_cred = True
                 
         if is_cred:
@@ -165,7 +167,7 @@ def parse_stock(raw: str):
     if current_blob:
         blobs.append(" ".join(current_blob))
         
-    # Filter and deduplicate
+    # Deduplicate and validate
     valid_blobs = []
     seen = set()
     for b in blobs:
@@ -174,7 +176,7 @@ def parse_stock(raw: str):
         cred_parts = b.split(":")
         if len(cred_parts) < 2: continue
         
-        # Extract `email:pass` or `phone:pass` as the unique deduplication key
+        # Unique key: email:pass or phone:pass or user:pass
         dedupe_key = (cred_parts[0].strip() + ":" + cred_parts[1].split()[0].split(" |")[0]).strip().lower()
         
         if dedupe_key in seen:
@@ -536,7 +538,7 @@ def _handle_stock_input(m, raw_text: str):
         return bot.reply_to(
             m,
             "❌ No valid configs found.\n"
-            "Each config must start with a valid <b>Email:Password</b> or <b>Phone:Password</b> format.",
+            "Format must be <b>user:pass</b>, <b>email:pass</b>, or <b>phone:pass</b>.",
         )
     added = add_configs(configs, m.from_user.id)
     total = available_stock()
