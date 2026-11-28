@@ -1,5 +1,5 @@
 # language: Python 3.11+, file: bot.py, target: Telegram Bot API on Render (polling + health server)
-# Single-file redeem bot with screenshot forwarding and TG post formatting.
+# Single-file redeem bot with screenshot forwarding and auto-formatted TG posts.
 
 import os
 import re
@@ -666,7 +666,11 @@ def state_handler(m):
         
     if state == "waiting_post_title":
         pending.pop(m.from_user.id, None)
-        title = m.text.strip()
+        title_text = m.text.strip()
+        
+        # Auto-format the title exactly as requested
+        formatted_title = f"💙 {title_text} 💙|By @SHAKIB2016"
+        
         codes = admin_recent_codes.get(m.from_user.id, [])
         if not codes:
             return bot.reply_to(m, "❌ No recent codes found to post.")
@@ -675,9 +679,15 @@ def state_handler(m):
         bot_username = f"@{bot_info.username}"
         
         code_lines = "\n".join(codes)
-        footer = f"\nRedeem from this bot {bot_username} 👀✔️"
         
-        full_text = f"{title}\n\nRedeem Codes\n\n{code_lines}\n{footer}"
+        # Construct the final block
+        full_text = (
+            f"{formatted_title}\n\n"
+            f"Redeem Codes ✅\n\n"
+            f"{code_lines}\n\n"
+            f"Redeem from this bot {bot_username} ✅"
+        )
+        
         safe_text = f"<pre>{html.escape(full_text)}</pre>"
         
         bot.send_message(
@@ -777,7 +787,7 @@ def on_cb(c):
             return bot.answer_callback_query(c.id, "No recent codes found. Generate new ones.", show_alert=True)
         pending[uid] = {"state": "waiting_post_title"}
         bot.answer_callback_query(c.id)
-        bot.send_message(chat, "✍️ Send the title for the post (e.g. <code>💟 58x unlocktool.org Accounts 💙</code>):")
+        bot.send_message(chat, "✍️ Send the title for the post (e.g. <code>62x ghoorilearning accounts</code>):\n\n<i>Emojis and credit will be added automatically.</i>")
 
     elif data == "a:stats" and is_admin(uid):
         bot.answer_callback_query(c.id)
