@@ -1,5 +1,5 @@
 # language: Python 3.11+, file: bot.py, target: Telegram Bot API on Render (polling + health server)
-# Single-file redeem bot with screenshot forwarding to admins.
+# Single-file redeem bot with screenshot forwarding and TG post formatting.
 
 import os
 import re
@@ -37,6 +37,7 @@ DEVELOPER = "@SHAKIB2016"
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 pending = {}  # user_id -> {"state": "..."}
+admin_recent_codes = {} # admin_id -> [list of codes]
 
 # ---------- helpers ----------
 def now_str():
@@ -276,7 +277,7 @@ def _handle_screenshot(m, file_id, is_file=False):
 @bot.message_handler(content_types=["photo"])
 def on_photo(m):
     if is_admin(m.from_user.id):
-        return  # admins don't need to send screenshots
+        return
     _handle_screenshot(m, m.photo[-1].file_id, is_file=False)
 
 # ---------- panels ----------
@@ -403,6 +404,10 @@ def cmd_cd(m):
     codes, actual = generate_codes(n, m.from_user.id)
     if not codes:
         return bot.reply_to(m, "😔 No available stock. Add stock first via /addstock.")
+    
+    # Store for the TG Post feature
+    admin_recent_codes[m.from_user.id] = codes
+    
     header = f"✅ <b>Generated {actual} codes</b>\n\n"
     chunks, cur = [], header
     for c in codes:
@@ -416,7 +421,15 @@ def cmd_cd(m):
         chunks.append(cur)
     for ch in chunks:
         bot.send_message(m.chat.id, ch)
-    bot.send_message(m.chat.id, f"📦 Remaining available stock: <b>{available_stock()}</b>")
+        
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("📋 Post to TG", callback_data="a:post"))
+    
+    bot.send_message(
+        m.chat.id, 
+        f"📦 Remaining available stock: <b>{available_stock()}</b>\n\n👉 <i>Tap below to format these codes for posting.</i>", 
+        reply_markup=kb
+    )
 
 # ---------- /addstock ----------
 @bot.message_handler(commands=["addstock"])
@@ -464,7 +477,6 @@ def on_document(m):
     doc = m.document
     fname = (doc.file_name or "").lower()
     
-    # Admin stock upload (.txt)
     if fname.endswith((".txt", ".text", ".log")):
         if not is_admin(m.from_user.id):
             return bot.reply_to(m, "⛔ Admin only.")
@@ -480,7 +492,6 @@ def on_document(m):
         _handle_stock_input(m, raw)
         return
         
-    # Image file as screenshot
     if fname.endswith((".jpg", ".jpeg", ".png", ".webp")):
         if is_admin(m.from_user.id):
             return
@@ -652,6 +663,29 @@ def state_handler(m):
         register_user(m.from_user)
         _handle_redeem(m, m.text or "")
         return
+        
+    if state == "waiting_post_title":
+        pending.pop(m.from_user.id, None)
+        title = m.text.strip()
+        codes = admin_recent_codes.get(m.from_user.id, [])
+        if not codes:
+            return bot.reply_to(m, "❌ No recent codes found to post.")
+            
+        bot_info = bot.get_me()
+        bot_username = f"@{bot_info.username}"
+        
+        code_lines = "\n".join(codes)
+        footer = f"\nRedeem from this bot {bot_username} 👀✔️"
+        
+        full_text = f"{title}\n\nRedeem Codes\n\n{code_lines}\n{footer}"
+        safe_text = f"<pre>{html.escape(full_text)}</pre>"
+        
+        bot.send_message(
+            m.chat.id,
+            "📋 <b>Copy & Paste to Telegram:</b>\n\n" + safe_text,
+            disable_web_page_preview=True
+        )
+        return
 
     if state == "confirm_clearstock":
         pending.pop(m.from_user.id, None)
@@ -737,6 +771,13 @@ def on_cb(c):
     elif data == "a:gen" and is_admin(uid):
         bot.answer_callback_query(c.id)
         bot.send_message(chat, "🎲 Send <code>/cd N</code> to generate N codes (e.g. /cd 10).")
+        
+    elif data == "a:post" and is_admin(uid):
+        if uid not in admin_recent_codes or not admin_recent_codes[uid]:
+            return bot.answer_callback_query(c.id, "No recent codes found. Generate new ones.", show_alert=True)
+        pending[uid] = {"state": "waiting_post_title"}
+        bot.answer_callback_query(c.id)
+        bot.send_message(chat, "✍️ Send the title for the post (e.g. <code>💟 58x unlocktool.org Accounts 💙</code>):")
 
     elif data == "a:stats" and is_admin(uid):
         bot.answer_callback_query(c.id)
