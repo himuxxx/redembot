@@ -1,5 +1,5 @@
 # language: Python 3.11+, file: bot.py, target: Telegram Bot API on Render (polling + health server)
-# Single-file redeem bot with smart universal parser.
+# Single-file redeem bot with fixed unique stock allocation.
 
 import os
 import re
@@ -85,6 +85,13 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_configs_status ON configs(status);
         CREATE INDEX IF NOT EXISTS idx_codes_used     ON codes(used);
         """)
+        
+        # Auto-migrate: mark any configs that already have generated codes as 'assigned' 
+        # so they don't get picked again by a new /cd command.
+        conn.execute("""
+            UPDATE configs SET status='assigned' 
+            WHERE id IN (SELECT config_id FROM codes WHERE used=0) AND status='available'
+        """)
     conn.close()
 
 def register_user(tg_user):
@@ -100,7 +107,8 @@ def register_user(tg_user):
 def available_stock() -> int:
     conn = get_conn()
     try:
-        return conn.execute("SELECT COUNT(*) c FROM configs WHERE status='available'").fetchone()["c"]
+        # Counts both 'available' (never assigned) and 'assigned' (has code, but unredeemed)
+        return conn.execute("SELECT COUNT(*) c FROM configs WHERE status IN ('available', 'assigned')").fetchone()["c"]
     finally:
         conn.close()
 
@@ -121,7 +129,6 @@ def parse_stock(raw: str):
     blobs = []
     current_blob = []
     
-    # Lines starting with these keywords are treated as metadata
     meta_keywords = [
         "plan:", "expiry:", "pc key:", "key expiry:", "status:", "found:", 
         "country:", "api:", "downloaded:", "config by", "configby", 
@@ -134,10 +141,8 @@ def parse_stock(raw: str):
         line = line.strip()
         if not line: continue
         
-        # Strip common hit prefixes
         line = re.sub(r'^(?:🎯 HIT \| |HIT \| |HIT \|)', '', line, flags=re.IGNORECASE).strip()
             
-        # Skip separator lines
         if line.startswith("===") or line.startswith("---"):
             continue
             
@@ -148,8 +153,6 @@ def parse_stock(raw: str):
         if ":" in line and not is_meta:
             pre_colon = line.split(":")[0].strip()
             
-            # It's a credential if it matches an email/phone pattern, 
-            # OR if there's no pipe before the colon (meaning it's likely a user:pass).
             if re.match(r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$', pre_colon) or re.match(r'^01\d{9}$', pre_colon):
                 is_cred = True
             elif " | " not in pre_colon and not pre_colon.startswith("http"):
@@ -167,7 +170,6 @@ def parse_stock(raw: str):
     if current_blob:
         blobs.append(" ".join(current_blob))
         
-    # Deduplicate and validate
     valid_blobs = []
     seen = set()
     for b in blobs:
@@ -176,7 +178,6 @@ def parse_stock(raw: str):
         cred_parts = b.split(":")
         if len(cred_parts) < 2: continue
         
-        # Unique key: email:pass or phone:pass or user:pass
         dedupe_key = (cred_parts[0].strip() + ":" + cred_parts[1].split()[0].split(" |")[0]).strip().lower()
         
         if dedupe_key in seen:
@@ -208,9 +209,11 @@ def generate_codes(n, admin_id, prefix="SK"):
     out = []
     try:
         cur = conn.cursor()
+        # Lock only 'available' configs
         rows = cur.execute(
             "SELECT id FROM configs WHERE status='available' ORDER BY id LIMIT ?", (n,)
         ).fetchall()
+        
         if not rows:
             return [], 0
         n = min(n, len(rows))
@@ -221,6 +224,8 @@ def generate_codes(n, admin_id, prefix="SK"):
                 "INSERT INTO codes (code, config_id, created_by, created_at, used) VALUES (?, ?, ?, ?, 0)",
                 (code, cid, admin_id, now_str()),
             )
+            # Mark as assigned so the NEXT /cd doesn't pick it up again
+            cur.execute("UPDATE configs SET status='assigned' WHERE id=?", (cid,))
             out.append(code)
         conn.commit()
         return out, n
@@ -238,7 +243,6 @@ def redeem(code, tg_user):
             
         prefix = code.split("-")[0]
         
-        # Check if user already redeemed a code from this prefix
         redeemed_count = cur.execute(
             "SELECT COUNT(*) c FROM codes WHERE redeemed_by=? AND code LIKE ?", 
             (tg_user.id, f"{prefix}-%")
@@ -247,7 +251,6 @@ def redeem(code, tg_user):
         if redeemed_count >= 1:
             return ("limit_reached", prefix)
 
-        # Validate code
         row = cur.execute("SELECT config_id, used FROM codes WHERE code=?", (code,)).fetchone()
         if not row:
             return ("not_found", None)
@@ -255,10 +258,10 @@ def redeem(code, tg_user):
             return ("already_used", None)
             
         cfg = cur.execute("SELECT id, content, status FROM configs WHERE id=?", (row["config_id"],)).fetchone()
-        if not cfg or cfg["status"] != "available":
+        # Allow both available and assigned
+        if not cfg or cfg["status"] not in ("available", "assigned"):
             return ("no_stock", None)
             
-        # Commit transaction
         u1 = cur.execute(
             "UPDATE codes SET used=1, redeemed_by=?, redeemed_at=? WHERE code=? AND used=0",
             (tg_user.id, now_str(), code),
@@ -268,7 +271,7 @@ def redeem(code, tg_user):
             return ("already_used", None)
             
         u2 = cur.execute(
-            "UPDATE configs SET status='claimed', claimed_by=?, claimed_at=? WHERE id=? AND status='available'",
+            "UPDATE configs SET status='claimed', claimed_by=?, claimed_at=? WHERE id=? AND status IN ('available', 'assigned')",
             (tg_user.id, now_str(), cfg["id"]),
         )
         if u2.rowcount != 1:
@@ -590,7 +593,7 @@ def on_document(m):
 def _send_stats(chat_id):
     conn = get_conn()
     try:
-        avail   = conn.execute("SELECT COUNT(*) c FROM configs WHERE status='available'").fetchone()["c"]
+        avail   = conn.execute("SELECT COUNT(*) c FROM configs WHERE status IN ('available', 'assigned')").fetchone()["c"]
         claimed = conn.execute("SELECT COUNT(*) c FROM configs WHERE status='claimed'").fetchone()["c"]
         codes_t = conn.execute("SELECT COUNT(*) c FROM codes").fetchone()["c"]
         codes_u = conn.execute("SELECT COUNT(*) c FROM codes WHERE used=1").fetchone()["c"]
@@ -708,8 +711,9 @@ def cmd_reset(m):
         uid = row["redeemed_by"]
         
         cur.execute("UPDATE codes SET used=0, redeemed_by=NULL, redeemed_at=NULL WHERE code=?", (code,))
+        # Set back to 'assigned', NOT 'available', so it stays locked to this code
         cur.execute(
-            "UPDATE configs SET status='available', claimed_by=NULL, claimed_at=NULL WHERE id=? AND status='claimed'",
+            "UPDATE configs SET status='assigned', claimed_by=NULL, claimed_at=NULL WHERE id=? AND status='claimed'",
             (cid,),
         )
         if uid:
@@ -794,7 +798,7 @@ def state_handler(m):
         try:
             with conn:
                 conn.execute("DELETE FROM codes WHERE used=0")
-                conn.execute("DELETE FROM configs WHERE status='available'")
+                conn.execute("DELETE FROM configs WHERE status IN ('available', 'assigned')")
         finally:
             conn.close()
         bot.reply_to(m, "🗑 Cleared all unused stock and their codes.")
