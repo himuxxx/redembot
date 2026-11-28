@@ -1,5 +1,5 @@
 # language: Python 3.11+, file: bot.py, target: Telegram Bot API on Render (polling + health server)
-# Single-file redeem bot with screenshot forwarding and auto-formatted TG posts.
+# Single-file redeem bot with multi-prefix support and strict 1-per-category limit.
 
 import os
 import re
@@ -30,7 +30,6 @@ DB_PATH = os.environ.get("DB_PATH", "redeem_bot.db")
 PORT = int(os.environ.get("PORT", "8080"))
 KEEPALIVE_URL = os.environ.get("KEEPALIVE_URL", "").strip()
 
-CODE_PREFIX = "SK-"
 CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/I/1
 CODE_LEN = 8
 DEVELOPER = "@SHAKIB2016"
@@ -105,10 +104,10 @@ def available_stock() -> int:
     finally:
         conn.close()
 
-def _gen_unique_code(conn) -> str:
+def _gen_unique_code(conn, prefix="SK") -> str:
     while True:
         body = "".join(secrets.choice(CODE_CHARS) for _ in range(CODE_LEN))
-        code = CODE_PREFIX + body
+        code = f"{prefix}-{body}"
         if not conn.execute("SELECT 1 FROM codes WHERE code=?", (code,)).fetchone():
             return code
 
@@ -153,7 +152,8 @@ def add_configs(configs, added_by):
         conn.close()
 
 # ---------- codes ----------
-def generate_codes(n, admin_id):
+def generate_codes(n, admin_id, prefix="SK"):
+    prefix = re.sub(r'[^A-Z0-9]', '', prefix.upper())
     conn = get_conn()
     out = []
     try:
@@ -166,7 +166,7 @@ def generate_codes(n, admin_id):
         n = min(n, len(rows))
         for r in rows:
             cid = r["id"]
-            code = _gen_unique_code(conn)
+            code = _gen_unique_code(conn, prefix)
             cur.execute(
                 "INSERT INTO codes (code, config_id, created_by, created_at, used) VALUES (?, ?, ?, ?, 0)",
                 (code, cid, admin_id, now_str()),
@@ -182,14 +182,33 @@ def redeem(code, tg_user):
     conn = get_conn()
     try:
         cur = conn.cursor()
+        
+        if "-" not in code:
+            return ("not_found", None)
+            
+        prefix = code.split("-")[0]
+        
+        # 1. Check if user already redeemed a code from this prefix
+        redeemed_count = cur.execute(
+            "SELECT COUNT(*) c FROM codes WHERE redeemed_by=? AND code LIKE ?", 
+            (tg_user.id, f"{prefix}-%")
+        ).fetchone()["c"]
+        
+        if redeemed_count >= 1:
+            return ("limit_reached", prefix)
+
+        # 2. Validate code
         row = cur.execute("SELECT config_id, used FROM codes WHERE code=?", (code,)).fetchone()
         if not row:
             return ("not_found", None)
         if row["used"]:
             return ("already_used", None)
+            
         cfg = cur.execute("SELECT id, content, status FROM configs WHERE id=?", (row["config_id"],)).fetchone()
         if not cfg or cfg["status"] != "available":
             return ("no_stock", None)
+            
+        # 3. Commit transaction
         u1 = cur.execute(
             "UPDATE codes SET used=1, redeemed_by=?, redeemed_at=? WHERE code=? AND used=0",
             (tg_user.id, now_str(), code),
@@ -197,6 +216,7 @@ def redeem(code, tg_user):
         if u1.rowcount != 1:
             conn.rollback()
             return ("already_used", None)
+            
         u2 = cur.execute(
             "UPDATE configs SET status='claimed', claimed_by=?, claimed_at=? WHERE id=? AND status='available'",
             (tg_user.id, now_str(), cfg["id"]),
@@ -204,6 +224,7 @@ def redeem(code, tg_user):
         if u2.rowcount != 1:
             conn.rollback()
             return ("no_stock", None)
+            
         cur.execute("UPDATE users SET total_redeems = COALESCE(total_redeems,0) + 1 WHERE user_id=?", (tg_user.id,))
         conn.commit()
         return ("ok", cfg["content"])
@@ -212,13 +233,13 @@ def redeem(code, tg_user):
 
 def normalize_code(raw: str) -> str:
     raw = (raw or "").strip().upper().replace(" ", "")
-    if raw.startswith("SK-"):
+    if "-" in raw:
         return raw
-    if raw.startswith("SK"):
-        return "SK-" + raw[2:]
-    if raw.startswith("CD-") or raw.startswith("CD"):
-        return "SK-" + raw.lstrip("CDcd-")
-    return "SK-" + raw
+    # Try to infer prefix from un-dashed input (e.g. SK12345678 -> SK-12345678)
+    m = re.match(r'^([A-Z]{2,4})([A-Z0-9]{6,10})$', raw)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}"
+    return raw
 
 # ---------- message builders ----------
 def send_redeemed(chat_id, tg_user, code, content):
@@ -371,6 +392,8 @@ def _handle_redeem(m, raw_code):
     if status == "ok":
         send_redeemed(m.chat.id, m.from_user, code, content)
         notify_admins_redeem(m.from_user, code)
+    elif status == "limit_reached":
+        bot.reply_to(m, f"⚠️ <b>Limit Reached!</b>\n\nYou have already redeemed a <b>{content}</b> code.\nYou can only redeem 1 code per category.")
     elif status == "not_found":
         bot.reply_to(m, "❌ Invalid code.")
     elif status == "already_used":
@@ -392,23 +415,37 @@ def cmd_redeem(m):
 def cmd_cd(m):
     if not is_admin(m.from_user.id):
         return bot.reply_to(m, "⛔ Admin only.")
+    
     parts = (m.text or "").split()
+    prefix = "SK"
     n = 10
-    if len(parts) > 1:
-        try:
+    
+    if len(parts) == 2:
+        if parts[1].isdigit():
             n = int(parts[1])
-        except ValueError:
-            return bot.reply_to(m, "Usage: <code>/cd 10</code> (count 1–500).")
+        else:
+            prefix = parts[1].upper()
+    elif len(parts) >= 3:
+        prefix = parts[1].upper()
+        if parts[2].isdigit():
+            n = int(parts[2])
+        else:
+            return bot.reply_to(m, "Usage: <code>/cd EX 10</code> (Prefix Count) or <code>/cd 10</code>")
+            
+    prefix = re.sub(r'[^A-Z0-9]', '', prefix)
+    if not prefix:
+        prefix = "SK"
+
     if n < 1 or n > 500:
         return bot.reply_to(m, "Count must be between 1 and 500.")
-    codes, actual = generate_codes(n, m.from_user.id)
+        
+    codes, actual = generate_codes(n, m.from_user.id, prefix)
     if not codes:
         return bot.reply_to(m, "😔 No available stock. Add stock first via /addstock.")
     
-    # Store for the TG Post feature
     admin_recent_codes[m.from_user.id] = codes
     
-    header = f"✅ <b>Generated {actual} codes</b>\n\n"
+    header = f"✅ <b>Generated {actual} {prefix} codes</b>\n\n"
     chunks, cur = [], header
     for c in codes:
         line = f"<code>{html.escape(c)}</code>\n"
@@ -615,15 +652,20 @@ def cmd_reset(m):
     conn = get_conn()
     try:
         cur = conn.cursor()
-        row = cur.execute("SELECT config_id FROM codes WHERE code=?", (code,)).fetchone()
+        row = cur.execute("SELECT config_id, redeemed_by FROM codes WHERE code=?", (code,)).fetchone()
         if not row:
             return bot.reply_to(m, "❌ Code not found.")
         cid = row["config_id"]
+        uid = row["redeemed_by"]
+        
         cur.execute("UPDATE codes SET used=0, redeemed_by=NULL, redeemed_at=NULL WHERE code=?", (code,))
         cur.execute(
             "UPDATE configs SET status='available', claimed_by=NULL, claimed_at=NULL WHERE id=? AND status='claimed'",
             (cid,),
         )
+        if uid:
+            cur.execute("UPDATE users SET total_redeems = MAX(0, COALESCE(total_redeems,1) - 1) WHERE user_id=?", (uid,))
+            
         conn.commit()
     finally:
         conn.close()
@@ -668,7 +710,6 @@ def state_handler(m):
         pending.pop(m.from_user.id, None)
         title_text = m.text.strip()
         
-        # Auto-format the title exactly as requested
         formatted_title = f"💙 {title_text} 💙|By @SHAKIB2016"
         
         codes = admin_recent_codes.get(m.from_user.id, [])
@@ -680,7 +721,6 @@ def state_handler(m):
         
         code_lines = "\n".join(codes)
         
-        # Construct the final block
         full_text = (
             f"{formatted_title}\n\n"
             f"Redeem Codes ✅\n\n"
@@ -768,7 +808,7 @@ def on_cb(c):
             "1. Get a code from admin (e.g. <code>SK-A1B2C3D4</code>)\n"
             "2. Tap <b>Redeem Code</b> or send <code>/redeem CODE</code>\n"
             "3. Receive your config instantly.\n\n"
-            "⚠️ Each code is single-use.\n\n"
+            "⚠️ Limit: 1 code per category (e.g. 1 SK, 1 EX).\n\n"
             f"🛠 DEVLOPER : {DEVELOPER}",
             disable_web_page_preview=True,
         )
@@ -780,7 +820,7 @@ def on_cb(c):
 
     elif data == "a:gen" and is_admin(uid):
         bot.answer_callback_query(c.id)
-        bot.send_message(chat, "🎲 Send <code>/cd N</code> to generate N codes (e.g. /cd 10).")
+        bot.send_message(chat, "🎲 Send <code>/cd N</code> for SK codes (e.g. /cd 10).\nOr <code>/cd EX 10</code> for different prefixes.")
         
     elif data == "a:post" and is_admin(uid):
         if uid not in admin_recent_codes or not admin_recent_codes[uid]:
