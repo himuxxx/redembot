@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: redeem-bot
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: DB_PATH
+        value: redeem_bot.db
+      - key: PYTHON_VERSION
+        value: 3.11.9
