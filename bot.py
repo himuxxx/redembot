@@ -1,9 +1,9 @@
-# language: Python 3.11+, file: bot.py, target: Telegram Bot API (Render free tier, polling + health server)
-# Single-file redeem bot: admin pastes bulk config stock, /cd N generates N single-use codes, /redeem CODE delivers one config once.
+# language: Python 3.11+, file: bot.py, target: Telegram Bot API on Render (polling + health server)
+# Single-file redeem bot: admin pastes/uploads bulk stock, /cd N generates N single-use codes, users redeem once.
+# Prefix: SK-  |  Developer credit: @SHAKIB2016
 
 import os
 import re
-import io
 import html
 import json
 import time
@@ -31,13 +31,12 @@ DB_PATH = os.environ.get("DB_PATH", "redeem_bot.db")
 PORT = int(os.environ.get("PORT", "8080"))
 KEEPALIVE_URL = os.environ.get("KEEPALIVE_URL", "").strip()
 
-CODE_PREFIX = "CD-"
+CODE_PREFIX = "SK-"
 CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/I/1
 CODE_LEN = 8
+DEVELOPER = "@SHAKIB2016"
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
-
-# in-memory conversational state (survives while process is alive; resets on Render restart — fine for admin actions)
 pending = {}  # user_id -> {"state": "..."}
 
 # ---------- helpers ----------
@@ -114,37 +113,34 @@ def _gen_unique_code(conn) -> str:
             return code
 
 # ---------- stock parsing ----------
-CRED_RE = re.compile(r'\b01\d{9}:\S+')  # 01 + 9 digits : non-space password
+CRED_RE = re.compile(r'^01\d{9}:\S+')
 
 def parse_stock(raw: str):
-    """Split bulk pasted stock into individual config blobs (credential + metadata)."""
+    """Split bulk stock into one blob per credential. Handles single-line
+    (`cred | meta`) and two-line (`cred\\n | meta`) formats.
+    Dedupes by phone:pass — same credential drops on repeat."""
     if not raw:
         return []
-    parts = re.split(r'(?=\b01\d{9}:\S+)', raw)
-    out = []
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return []
+
+    parts = re.split(r'\n(?=\s*01\d{9}:\S+)', raw)
+
+    blobs, seen = [], set()
     for p in parts:
         p = p.strip()
-        if not p or not CRED_RE.match(p):
+        if not p:
             continue
-        lines = p.split("\n", 1)
-        first = lines[0].strip()
-        rest  = lines[1].strip() if len(lines) > 1 else ""
-        m = re.match(r'^(01\d{9}:\S+)\s*\|?\s*(.*)$', first)
-        if m:
-            cred, tail = m.group(1), m.group(2).strip()
-            if tail:
-                tail = tail if tail.startswith("|") else "| " + tail
-                rest = (tail + ("\n" + rest if rest else "")).strip()
-            p = cred + ("\n" + rest if rest else "")
-        out.append(p.strip())
-    # dedupe preserving order
-    seen, uniq = set(), []
-    for c in out:
-        if c in seen:
+        one_line = " ".join(line.strip() for line in p.split("\n") if line.strip())
+        if not CRED_RE.match(one_line):
             continue
-        seen.add(c)
-        uniq.append(c)
-    return uniq
+        cred = one_line.split(None, 1)[0]
+        if cred in seen:
+            continue
+        seen.add(cred)
+        blobs.append(one_line)
+    return blobs
 
 def add_configs(configs, added_by):
     if not configs:
@@ -220,26 +216,31 @@ def redeem(code, tg_user):
 
 def normalize_code(raw: str) -> str:
     raw = (raw or "").strip().upper().replace(" ", "")
-    if raw.startswith("CD-"):
+    if raw.startswith("SK-"):
         return raw
-    if raw.startswith("CD"):
-        return "CD-" + raw[2:]
-    return "CD-" + raw
+    if raw.startswith("SK"):
+        return "SK-" + raw[2:]
+    if raw.startswith("CD-") or raw.startswith("CD"):
+        # backward-compat: accept old CD- prefix, map to SK-
+        return "SK-" + raw.lstrip("CDcd-")
+    return "SK-" + raw
 
 # ---------- message builders ----------
 def send_redeemed(chat_id, tg_user, code, content):
     safe = html.escape(content)
+    name = html.escape(tg_user.first_name or "User")
     text = (
-        "🎉 <b>CONFIG REDEEMED SUCCESSFULLY</b>\n"
+        "🎉 <b>REDEEMED SUCCESSFULLY</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n\n"
         f"<pre>{safe}</pre>\n"
         "━━━━━━━━━━━━━━━━━━━━\n\n"
         f"🔑 <b>Code:</b> <code>{html.escape(code)}</code>\n"
         f"⏱ <b>Time:</b> {now_str()}\n"
-        f"👤 <b>Redeemed by:</b> {html.escape(tg_user.first_name or 'User')}\n\n"
-        "⚠️ <i>This code is now used and cannot be redeemed again.</i>"
+        f"👤 <b>Redeemed by:</b> {name}\n\n"
+        "⚠️ <i>This code is now used and cannot be redeemed again.</i>\n"
+        f"🛠 <b>DEVELOPER :</b> <a href=\"https://t.me/{DEVELOPER.lstrip('@')}\">{DEVELOPER}</a>"
     )
-    bot.send_message(chat_id, text)
+    bot.send_message(chat_id, text, disable_web_page_preview=True)
 
 def notify_admins_redeem(tg_user, code):
     for aid in ADMIN_IDS:
@@ -286,26 +287,30 @@ def admin_panel():
     )
     return kb
 
-# ---------- command handlers ----------
+# ---------- commands ----------
 @bot.message_handler(commands=["start"])
 def cmd_start(m):
     register_user(m.from_user)
     name = html.escape(m.from_user.first_name or "there")
     if is_admin(m.from_user.id):
-        text = (
+        bot.send_message(
+            m.chat.id,
             f"👋 <b>Welcome back, Boss!</b>\n\n"
             f"📦 Available Stock: <b>{available_stock()}</b>\n\n"
-            "Manage the bot from the panel below."
+            f"🛠 DEVLOPER : {DEVELOPER}\n\n"
+            "Manage the bot from the panel below.",
+            reply_markup=admin_panel(),
+            disable_web_page_preview=True,
         )
-        bot.send_message(m.chat.id, text, reply_markup=admin_panel())
     else:
-        text = (
+        bot.send_message(
+            m.chat.id,
             f"👋 <b>Welcome, {name}!</b>\n\n"
             "Redeem a config code in seconds. Each code is <b>single-use</b>.\n\n"
             "👉 Tap <b>Redeem Code</b> below and send your code.\n"
-            "Or type <code>/redeem CODE</code>."
+            "Or type <code>/redeem CODE</code>.",
+            reply_markup=user_panel(),
         )
-        bot.send_message(m.chat.id, text, reply_markup=user_panel())
 
 @bot.message_handler(commands=["admin"])
 def cmd_admin(m):
@@ -322,7 +327,9 @@ def cmd_help(m):
     bot.reply_to(
         m,
         "🔑 <code>/redeem CODE</code> — redeem a code\n"
-        "📊 /start — open your panel",
+        "📊 /start — open your panel\n\n"
+        f"🛠 DEVLOPER : {DEVELOPER}",
+        disable_web_page_preview=True,
     )
 
 @bot.message_handler(commands=["cancel"])
@@ -350,7 +357,7 @@ def cmd_redeem(m):
     parts = (m.text or "").split(None, 1)
     if len(parts) < 2:
         pending[m.from_user.id] = {"state": "waiting_redeem"}
-        return bot.reply_to(m, "🔑 Send me the code now (e.g. <code>CD-ABCD1234</code>).")
+        return bot.reply_to(m, "🔑 Send me the code now (e.g. <code>SK-ABCD1234</code>).")
     _handle_redeem(m, parts[1])
 
 # ---------- /cd ----------
@@ -371,7 +378,6 @@ def cmd_cd(m):
     if not codes:
         return bot.reply_to(m, "😔 No available stock. Add stock first via /addstock.")
     header = f"✅ <b>Generated {actual} codes</b>\n\n"
-    # chunk to stay under 4096 chars per message
     chunks, cur = [], header
     for c in codes:
         line = f"<code>{html.escape(c)}</code>\n"
@@ -392,7 +398,59 @@ def cmd_addstock(m):
     if not is_admin(m.from_user.id):
         return bot.reply_to(m, "⛔ Admin only.")
     pending[m.from_user.id] = {"state": "waiting_stock"}
-    bot.reply_to(m, "📦 Send me the bulk stock now (paste all configs in one message).\n\nSend /cancel to abort.")
+    bot.reply_to(
+        m,
+        "📦 Send me the bulk stock now.\n\n"
+        "• Paste all configs in one message, OR\n"
+        "• Upload a <code>.txt</code> file (e.g. <code>hit.txt</code>)\n\n"
+        "Send /cancel to abort.",
+    )
+
+# ---------- stock input shared ----------
+def _handle_stock_input(m, raw_text: str):
+    configs = parse_stock(raw_text)
+    if not configs:
+        return bot.reply_to(
+            m,
+            "❌ No valid configs found.\n"
+            "Each config must start with <code>01XXXXXXXXX:password</code>.",
+        )
+    added = add_configs(configs, m.from_user.id)
+    total = available_stock()
+    preview_lines = []
+    for c in configs[:3]:
+        clip = c if len(c) <= 110 else c[:110] + "…"
+        preview_lines.append(f"<code>{html.escape(clip)}</code>")
+    preview = "\n".join(preview_lines)
+    bot.reply_to(
+        m,
+        f"✅ <b>Stock added</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"📥 Parsed: <b>{len(configs)}</b> configs\n"
+        f"✅ Inserted: <b>{added}</b>\n"
+        f"📦 Available stock: <b>{total}</b>\n\n"
+        f"<b>Preview (first 3):</b>\n{preview}\n\n"
+        f"👉 Now run <code>/cd N</code> to generate codes.",
+    )
+
+@bot.message_handler(content_types=["document"])
+def on_document(m):
+    if not is_admin(m.from_user.id):
+        return
+    doc = m.document
+    fname = (doc.file_name or "").lower()
+    if not fname.endswith((".txt", ".text", ".log")):
+        return bot.reply_to(m, "❌ Only .txt files are accepted for stock upload.")
+    if doc.file_size and doc.file_size > 5 * 1024 * 1024:
+        return bot.reply_to(m, "❌ File too large (max 5 MB).")
+    try:
+        file_info = bot.get_file(doc.file_id)
+        data = bot.download_file(file_info.file_path)
+        raw = data.decode("utf-8", errors="ignore")
+    except Exception as e:
+        log.exception("download failed")
+        return bot.reply_to(m, f"❌ Download failed: {e}")
+    _handle_stock_input(m, raw)
 
 # ---------- stats / codes / users ----------
 def _send_stats(chat_id):
@@ -504,7 +562,7 @@ def cmd_reset(m):
         return bot.reply_to(m, "⛔ Admin only.")
     parts = (m.text or "").split(None, 1)
     if len(parts) < 2:
-        return bot.reply_to(m, "Usage: <code>/reset CD-XXXXXXXX</code>")
+        return bot.reply_to(m, "Usage: <code>/reset SK-XXXXXXXX</code>")
     code = normalize_code(parts[1])
     conn = get_conn()
     try:
@@ -534,10 +592,8 @@ def cmd_delstock(m):
         "⚠️ This deletes <b>ALL unused stock</b> and their unused codes.\nReply <code>yes</code> to confirm.",
     )
 
-# ---------- state router (text messages when a flow is pending) ----------
-@bot.message_handler(
-    func=lambda m: m.from_user.id in pending and m.content_type == "text",
-)
+# ---------- state router ----------
+@bot.message_handler(func=lambda m: m.from_user.id in pending and m.content_type == "text")
 def state_handler(m):
     st = pending.get(m.from_user.id)
     if not st:
@@ -545,15 +601,8 @@ def state_handler(m):
     state = st.get("state")
 
     if state == "waiting_stock":
-        configs = parse_stock(m.text or "")
-        if not configs:
-            return bot.reply_to(m, "❌ No valid configs found. Try again or /cancel.")
-        added = add_configs(configs, m.from_user.id)
         pending.pop(m.from_user.id, None)
-        bot.reply_to(
-            m,
-            f"✅ Added <b>{added}</b> configs to stock.\n📦 Total available: <b>{available_stock()}</b>",
-        )
+        _handle_stock_input(m, m.text or "")
         return
 
     if state == "waiting_broadcast":
@@ -592,7 +641,7 @@ def on_cb(c):
     if data == "u:redeem":
         pending[uid] = {"state": "waiting_redeem"}
         bot.answer_callback_query(c.id)
-        bot.send_message(chat, "🔑 Send me the code (e.g. <code>CD-ABCD1234</code>).")
+        bot.send_message(chat, "🔑 Send me the code (e.g. <code>SK-ABCD1234</code>).")
 
     elif data == "u:stats":
         conn = get_conn()
@@ -606,7 +655,9 @@ def on_cb(c):
         if row:
             bot.send_message(
                 chat,
-                f"📊 <b>Your Stats</b>\n\n✅ Total redeems: <b>{row['total_redeems'] or 0}</b>\n📅 Joined: {row['joined_at'] or '—'}",
+                f"📊 <b>Your Stats</b>\n\n"
+                f"✅ Total redeems: <b>{row['total_redeems'] or 0}</b>\n"
+                f"📅 Joined: {row['joined_at'] or '—'}",
             )
 
     elif data == "u:configs":
@@ -633,16 +684,18 @@ def on_cb(c):
         bot.send_message(
             chat,
             "🔑 <b>How to redeem</b>\n\n"
-            "1. Get a code from admin (e.g. <code>CD-A1B2C3D4</code>)\n"
+            "1. Get a code from admin (e.g. <code>SK-A1B2C3D4</code>)\n"
             "2. Tap <b>Redeem Code</b> or send <code>/redeem CODE</code>\n"
             "3. Receive your config instantly.\n\n"
-            "⚠️ Each code is single-use.",
+            "⚠️ Each code is single-use.\n\n"
+            f"🛠 DEVLOPER : {DEVELOPER}",
+            disable_web_page_preview=True,
         )
 
     elif data == "a:addstock" and is_admin(uid):
         pending[uid] = {"state": "waiting_stock"}
         bot.answer_callback_query(c.id)
-        bot.send_message(chat, "📦 Send me the bulk stock now (one message). /cancel to abort.")
+        bot.send_message(chat, "📦 Send the bulk stock now (paste text or upload .txt). /cancel to abort.")
 
     elif data == "a:gen" and is_admin(uid):
         bot.answer_callback_query(c.id)
@@ -667,7 +720,7 @@ def on_cb(c):
 
     elif data == "a:resetcode" and is_admin(uid):
         bot.answer_callback_query(c.id)
-        bot.send_message(chat, "Send <code>/reset CD-XXXXXXXX</code> to make a code reusable.")
+        bot.send_message(chat, "Send <code>/reset SK-XXXXXXXX</code> to make a code reusable.")
 
     elif data == "a:clearstock" and is_admin(uid):
         pending[uid] = {"state": "confirm_clearstock"}
