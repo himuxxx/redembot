@@ -1,5 +1,5 @@
 # language: Python 3.11+, file: bot.py, target: Telegram Bot API on Render (polling + health server)
-# Single-file redeem bot with fixed unique stock allocation.
+# Single-file redeem bot with bulletproof universal parser and fixed stock allocation.
 
 import os
 import re
@@ -107,7 +107,6 @@ def register_user(tg_user):
 def available_stock() -> int:
     conn = get_conn()
     try:
-        # Counts both 'available' (never assigned) and 'assigned' (has code, but unredeemed)
         return conn.execute("SELECT COUNT(*) c FROM configs WHERE status IN ('available', 'assigned')").fetchone()["c"]
     finally:
         conn.close()
@@ -119,7 +118,7 @@ def _gen_unique_code(conn, prefix="SK") -> str:
         if not conn.execute("SELECT 1 FROM codes WHERE code=?", (code,)).fetchone():
             return code
 
-# ---------- Universal Stock Parsing ----------
+# ---------- Bulletproof Universal Stock Parsing ----------
 def parse_stock(raw: str):
     if not raw: return []
     raw = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
@@ -141,8 +140,10 @@ def parse_stock(raw: str):
         line = line.strip()
         if not line: continue
         
+        # Strip common hit prefixes
         line = re.sub(r'^(?:🎯 HIT \| |HIT \| |HIT \|)', '', line, flags=re.IGNORECASE).strip()
             
+        # Skip separator lines
         if line.startswith("===") or line.startswith("---"):
             continue
             
@@ -153,6 +154,7 @@ def parse_stock(raw: str):
         if ":" in line and not is_meta:
             pre_colon = line.split(":")[0].strip()
             
+            # Check if it's a valid Email, Phone, or User format
             if re.match(r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$', pre_colon) or re.match(r'^01\d{9}$', pre_colon):
                 is_cred = True
             elif " | " not in pre_colon and not pre_colon.startswith("http"):
@@ -172,14 +174,24 @@ def parse_stock(raw: str):
         
     valid_blobs = []
     seen = set()
+    
     for b in blobs:
         if ":" not in b: continue
         
-        cred_parts = b.split(":")
-        if len(cred_parts) < 2: continue
+        # Split only on the FIRST colon to separate user and pass
+        parts = b.split(":", 1)
+        if len(parts) < 2: continue
         
-        dedupe_key = (cred_parts[0].strip() + ":" + cred_parts[1].split()[0].split(" |")[0]).strip().lower()
+        user = parts[0].strip()
+        pass_part = parts[1].strip()
         
+        # Extract just the password part before any spaces or pipes
+        password = re.split(r'[\s|]', pass_part)[0].strip()
+        
+        if not user or not password:
+            continue
+            
+        dedupe_key = f"{user}:{password}".lower()
         if dedupe_key in seen:
             continue
         seen.add(dedupe_key)
@@ -258,7 +270,6 @@ def redeem(code, tg_user):
             return ("already_used", None)
             
         cfg = cur.execute("SELECT id, content, status FROM configs WHERE id=?", (row["config_id"],)).fetchone()
-        # Allow both available and assigned
         if not cfg or cfg["status"] not in ("available", "assigned"):
             return ("no_stock", None)
             
@@ -574,7 +585,8 @@ def on_document(m):
         try:
             file_info = bot.get_file(doc.file_id)
             data = bot.download_file(file_info.file_path)
-            raw = data.decode("utf-8", errors="ignore")
+            # Use utf-8-sig to automatically ignore any BOM character
+            raw = data.decode("utf-8-sig", errors="ignore")
         except Exception as e:
             log.exception("download failed")
             return bot.reply_to(m, f"❌ Download failed: {e}")
@@ -711,7 +723,6 @@ def cmd_reset(m):
         uid = row["redeemed_by"]
         
         cur.execute("UPDATE codes SET used=0, redeemed_by=NULL, redeemed_at=NULL WHERE code=?", (code,))
-        # Set back to 'assigned', NOT 'available', so it stays locked to this code
         cur.execute(
             "UPDATE configs SET status='assigned', claimed_by=NULL, claimed_at=NULL WHERE id=? AND status='claimed'",
             (cid,),
